@@ -13,6 +13,8 @@ class SharpaTacmapCfg(MultiMeshRayCasterCfg):
     # vbts, sampled points and normal directions（numpy formate）
     points_npy: str = MISSING       # "/path/to/surface_points.npy"
     normals_npy: str = MISSING      # "/path/to/surface_normals.npy"
+    valid_mask_npy: str | None = None
+    same_target_contact: bool = False
     resolution_step: int = MISSING  # 1 for (240, 240), 2 for (120, 120)
     native_resolution: int = 240
     # None retains the simulation device for existing collection workflows.

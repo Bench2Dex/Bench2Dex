@@ -26,6 +26,7 @@ Usage:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -58,6 +59,7 @@ parser.add_argument("--save-sample-frames", type=str, default=None,
                     help="Dir to save PNG frames at key indices (for debugging).")
 parser.add_argument("--enable-rgb", action="store_true", help="Enable RGB image capture during replay.")
 parser.add_argument("--enable-depth", action="store_true", help="Enable depth image capture during replay.")
+parser.add_argument("--tactile-map-dir", help="Directory containing the TacMap NPYs for the replay robot.")
 parser.add_argument("--enable-tactile", action="store_true", help="Enable tactile capture during replay.")
 parser.add_argument("--tactile-only", action="store_true",
                     help="Capture only tactile data; implies --enable-tactile and skips RGB camera output.")
@@ -86,7 +88,8 @@ AppLauncher.add_app_launcher_args(parser)
 add_logging_arguments(parser)
 args_cli = parser.parse_args()
 configure_logging(args_cli.log_level)
-args_cli.enable_cameras = True  # Isaac camera stack is needed for render + optional sensors.
+map_only_replay = args_cli.tactile_only and bool(args_cli.tactile_map_dir)
+args_cli.enable_cameras = not map_only_replay
 configure_headless_camera_parity_experience(args_cli, log_prefix="replay")
 
 app_launcher = AppLauncher(args_cli)
@@ -259,6 +262,7 @@ def main() -> None:
         script_dir=SCRIPT_DIR,
     )
     robot_key = f["meta/robot_key"][()].decode()
+    sync_tactile_links = map_only_replay and robot_key != "multi_iiwa7_with_sharpa"
     data_fps = int(f["meta/fps"][()])
     frame_count = int(f["meta/frame_count"][()])
 
@@ -326,7 +330,7 @@ def main() -> None:
         cli_enable_tactile=bool(args_cli.enable_tactile or tactile_only),
         collect_tactile_enabled=collect_cfg.enabled("tactile"),
     )
-    if tactile_enabled and not tacmap_supported(robot_key):
+    if tactile_enabled and not tacmap_supported(robot_key, args_cli.tactile_map_dir):
         raise ValueError(
             f"TacMap assets are missing or TacMap is not configured for robot_key={robot_key!r}."
         )
@@ -540,6 +544,7 @@ def main() -> None:
             object_body_types,
         )
         tactile_rig = TacMapRig(
+            sensor_map_dir=args_cli.tactile_map_dir,
             robot_key=robot_key,
             object_prim_paths=tacmap_object_prim_paths,
             object_body_types=tacmap_object_body_types,
@@ -624,8 +629,10 @@ def main() -> None:
     cam_extrinsics: dict[str, list[np.ndarray]] = {cid: [] for cid in cam_ids_to_capture}
     cam_metadata: dict[str, dict[str, object]] = {}
     tactile_writer: IncrementalTacMapWriter | None = None
+    preserve_recorded_metadata = map_only_replay and args_cli.restore_generalization
     if tactile_rig is not None:
-        tactile_writer = IncrementalTacMapWriter(output_path, frame_count)
+        tactile_writer = IncrementalTacMapWriter(output_path, frame_count, sparse=map_only_replay,
+                                                preserve_metadata=preserve_recorded_metadata)
         tactile_writer.open()
 
     # Kinematic replay is the default: every frame is an explicit HDF5 state.
@@ -637,8 +644,9 @@ def main() -> None:
         flush=True,
     )
 
-    for _ in range(args_cli.warmup_steps):
-        sim.render()
+    if not map_only_replay:
+        for _ in range(args_cli.warmup_steps):
+            sim.render()
 
     # ── 11b. Camera preflight at HOME (for comparison with run_policy) ─
     if camera_rig is not None:
@@ -705,15 +713,29 @@ def main() -> None:
     _frame_dt = 1.0 / data_fps if (args_cli.realtime and not any_capture) else None
     _next_frame_wall = time.monotonic()
 
+    # The tactile-only path visits each recorded pose once. Transfer the full small
+    # joint trajectory up front, and compress the previous frame on a CPU thread.
+    write_pool = ThreadPoolExecutor(max_workers=1) if map_only_replay else None
+    pending_write = None
+    if map_only_replay:
+        poses_device = default_qpos.expand(frame_count, -1).clone()
+        for h_idx, r_idx in joint_map.items():
+            poses_device[:, r_idx] = torch.as_tensor(qpos_all[:, h_idx], device=sim.device) + joint_offset[r_idx]
+        zero_velocity = torch.zeros_like(robot_art.data.default_joint_pos)
+
     for frame_idx in range(frame_count):
         # A) Set robot joint state AND position-drive targets so the PD
         # controller holds the commanded pose if a fallback/tactile PhysX
         # refresh is needed. In the normal RGB/depth path, this is pure
         # kinematic state assignment followed by render.
-        qpos_t = robot_art.data.default_joint_pos.clone()
-        for h_idx, r_idx in joint_map.items():
-            qpos_t[0, r_idx] = float(qpos_all[frame_idx, h_idx]) + joint_offset[r_idx]
-        qvel_t = torch.zeros_like(qpos_t)
+        if map_only_replay:
+            qpos_t = poses_device[frame_idx:frame_idx + 1]
+            qvel_t = zero_velocity
+        else:
+            qpos_t = robot_art.data.default_joint_pos.clone()
+            for h_idx, r_idx in joint_map.items():
+                qpos_t[0, r_idx] = float(qpos_all[frame_idx, h_idx]) + joint_offset[r_idx]
+            qvel_t = torch.zeros_like(qpos_t)
 
         def _write_current_recorded_state() -> None:
             _write_replay_state_to_sim(
@@ -737,11 +759,15 @@ def main() -> None:
                 pre_step_hooks=pre_step_hooks,
                 write_recorded_state=_write_current_recorded_state,
             )
+            if sync_tactile_links:
+                # Ray queries read link transforms. Refresh them after restoring joint positions.
+                sim.physics_sim_view.update_articulations_kinematic()
 
         if camera_rig is not None:
             camera_rig.sync_mounted_camera_poses()
 
-        sim.render()
+        if not map_only_replay:
+            sim.render()
 
         # Opt-in frame-0 profile dump: report world positions of robot root,
         # all body links (so you can pick out fingertips), and each object's
@@ -866,7 +892,13 @@ def main() -> None:
                     }
 
         if tactile_rig is not None and tactile_writer is not None:
-            tactile_writer.write_frame(frame_idx, tactile_rig.capture(dt=sim.get_physics_dt()))
+            payload = tactile_rig.capture(dt=sim.get_physics_dt())
+            if write_pool is None:
+                tactile_writer.write_frame(frame_idx, payload)
+            else:
+                if pending_write is not None:
+                    pending_write.result()
+                pending_write = write_pool.submit(tactile_writer.write_frame, frame_idx, payload)
 
         # F) Progress
         done = frame_idx + 1
@@ -895,6 +927,10 @@ def main() -> None:
         n_extr = len(cam_extrinsics[cam_id])
         print(f"[replay] Camera '{cam_id}': {n_rgb} RGB frames, {n_depth} depth frames, {n_extr} extrinsics")
 
+    if write_pool is not None:
+        write_pool.shutdown(wait=True)
+        if pending_write is not None:
+            pending_write.result()
     if tactile_writer is not None:
         try:
             print(f"[replay] Finalizing tactile data in {output_path}")
@@ -920,7 +956,8 @@ def main() -> None:
         print("[replay] Replay-only mode, no data written")
 
     # ── 13b. Store generalization metadata in output HDF5 ─────────
-    if generalization_enabled and output_path and generalization_sample is not None:
+    # A tactile-only map replacement retains the recorded sample alongside its original RGB.
+    if generalization_enabled and output_path and generalization_sample is not None and not preserve_recorded_metadata:
         sample_dict = scene_generalization_sample_to_dict(generalization_sample)
         sample_dict["_replay_generalization_mode"] = _replay_generalization_mode
         sample_dict["_generalization_split"] = args_cli.generalization_split or getattr(generalization_cfg, "asset_split", None)

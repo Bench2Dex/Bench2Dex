@@ -359,7 +359,10 @@ def _mark_tactile_modality(f: h5py.File) -> None:
 class IncrementalTacMapWriter:
     """Write TacMap tactile frames to HDF5 one at a time."""
 
-    def __init__(self, output_path: str, frame_count: int) -> None:
+    def __init__(self, output_path: str, frame_count: int, *, sparse: bool = False,
+                 preserve_metadata: bool = False) -> None:
+        self._sparse = sparse
+        self._preserve_metadata = preserve_metadata
         self._output_path = output_path
         self._frame_count = frame_count
         self._f: h5py.File | None = None
@@ -380,6 +383,8 @@ class IncrementalTacMapWriter:
     def write_frame(self, frame_idx: int, payload: dict[str, object]) -> None:
         if self._f is None or self._tactile_grp is None:
             raise RuntimeError("IncrementalTacMapWriter is not open.")
+        if self._sparse and frame_idx != self._frames_written:
+            raise ValueError(f"Non-sequential sparse TacMap write at frame {frame_idx}")
         if not self._initialized:
             self._init_datasets(payload)
             self._initialized = True
@@ -464,7 +469,8 @@ class IncrementalTacMapWriter:
                 raise ValueError(
                     f"TacMap site '{site_name}' shape changed from {ds.shape[1:]} to {arr.shape}."
                 )
-            ds[idx] = arr
+            if not self._sparse or arr.any():
+                ds[idx] = arr
         raw_depth_payload = dict(payload.get("distance_along_normal_m", {}))
         for site_name, ds in self._raw_depth_datasets.items():
             site_payload = raw_depth_payload.get(site_name)
@@ -475,7 +481,8 @@ class IncrementalTacMapWriter:
                 raise ValueError(
                     f"TacMap raw depth site '{site_name}' shape changed from {ds.shape[1:]} to {arr.shape}."
                 )
-            ds[idx] = arr
+            if not self._sparse or arr.any():
+                ds[idx] = arr
         contact_mask_payload = dict(payload.get("contact_mask", {}))
         for site_name, ds in self._contact_mask_datasets.items():
             site_payload = contact_mask_payload.get(site_name)
@@ -486,7 +493,8 @@ class IncrementalTacMapWriter:
                 raise ValueError(
                     f"TacMap contact mask site '{site_name}' shape changed from {ds.shape[1:]} to {arr.shape}."
                 )
-            ds[idx] = arr
+            if not self._sparse or arr.any():
+                ds[idx] = arr
 
     def close(self) -> None:
         if self._f is None:
@@ -496,7 +504,10 @@ class IncrementalTacMapWriter:
                 f"[WARN] TacMap frame count mismatch: expected {self._frame_count}, "
                 f"got {self._frames_written}. Data may be misaligned with trajectory."
             )
-        _mark_tactile_modality(self._f)
+        if self._sparse:
+            self._tactile_grp.attrs["frames_written"] = self._frames_written
+        if not self._preserve_metadata:
+            _mark_tactile_modality(self._f)
         self._f.close()
         self._f = None
         self._tactile_grp = None

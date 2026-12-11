@@ -114,7 +114,8 @@ class TacMapDeviceTests(unittest.TestCase):
             _mesh_positions_w=torch.zeros(1, 2, 3, device=device),
             _mesh_orientations_w=torch.zeros(1, 2, 4, device=device),
             ray_hits_w=torch.zeros(1, 2, 3, device=device), _mesh_ids_wp=None,
-            cfg=SimpleNamespace(max_distance=0.015, cpd_max_dist=0.5, update_mesh_ids=False),
+            _valid_pixels=None,
+            cfg=SimpleNamespace(max_distance=0.015, cpd_max_dist=0.5, update_mesh_ids=False, same_target_contact=False),
             _data=SimpleNamespace(pos_w=torch.zeros(1, 3, device=device), output={
                 'distance_along_normal_m': torch.zeros(1, 2, 1, device=device),
                 'contact_mask': torch.zeros(1, 2, 1, dtype=torch.bool, device=device),
@@ -134,6 +135,12 @@ class TacMapDeviceTests(unittest.TestCase):
         self.assertEqual(sensor._data.output['contact_mask'].flatten().tolist(), [True, False])
         torch.testing.assert_close(sensor._data.output['distance_along_normal_m'].flatten(),
                                    torch.tensor([0.01, 0.], device=device))
+        # The first ray hits again, but this time it is a padded copy of a neighbouring pixel.
+        calls.clear()
+        sensor._valid_pixels = torch.tensor([[False, True]], device=device)
+        update(sensor, ids)
+        self.assertFalse(sensor._data.output['contact_mask'].any())
+        self.assertFalse(sensor._data.output['distance_along_normal_m'].any())
         # A new physics pose must be read on the next sample, not cached at reset.
         attached_pose[0] += 1.
         update_rays(sensor, ids)
