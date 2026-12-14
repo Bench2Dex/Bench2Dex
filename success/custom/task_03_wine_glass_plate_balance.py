@@ -1,42 +1,31 @@
 """Success evaluator for 03_wine_glass_plate_balance.
 
-Three identical wine glasses must be upright and each placed at one of three
-target positions (within 0.05 m).  Any glass can occupy any target -- no ordering.
+Match upright glasses to distinct plates at their current poses, in any order.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict
+
+from success.condition_evaluator import evaluate_conditions
+from success.state_utils import quat_rotate_vector, world_axis_from_pose
 
 
 GLASS_IDS = ("obj_194_wineglass_1", "obj_194_wineglass_2", "obj_194_wineglass_3")
 
-# Three target positions on the table (x, y), matching the initial glass spawns.
-TARGETS: List[Tuple[float, float]] = [
-    (0.58, 0.25),
-    (0.08, 0.25),
-    (-0.42, 0.25),
-]
-
+PLATE_IDS = ("obj_029_plate_1", "obj_029_plate_2", "obj_029_plate_3")
+# Local XY midpoint of the plate mesh at the scene scale (1.1).
+PLATE_CENTER = (-0.012783, 0.000018, 0.0)
+# The glass origin is at its base. The highest point on the plate is ~26 mm.
+MAX_BASE_HEIGHT_M = 0.03
 TOLERANCE_M = 0.10
 UPRIGHT_TOLERANCE_DEG = 30.0
 LOCAL_UPRIGHT_AXIS = "y"  # rpy_deg [90, 0, 0] rotates Y into world +Z
 
 
-def _pos_xy(states: Dict[str, Any], obj_id: str) -> Tuple[float, float]:
-    pose = states[obj_id]["pose_world"]
-    return (float(pose[0]), float(pose[1]))
-
-
-def _dist_xy(a: Tuple[float, float], b: Tuple[float, float]) -> float:
-    return math.hypot(a[0] - b[0], a[1] - b[1])
-
-
 def _upright(states: Dict[str, Any], obj_id: str) -> bool:
-    from success.state_utils import world_axis_from_pose
-
     state = states.get(obj_id)
     if state is None or state.get("pose_world") is None:
         return False
@@ -45,34 +34,26 @@ def _upright(states: Dict[str, Any], obj_id: str) -> bool:
 
 
 def _count_placed(states: Dict[str, Any]) -> int:
-    """Return the max number of glasses that can be matched to unique targets
-    within tolerance, considering all permutations (Hungarian for n=3)."""
-    if not all(obj_id in states and states[obj_id].get("pose_world") is not None for obj_id in GLASS_IDS):
+    """Count resting glasses with a one-to-one assignment to live plates."""
+    if any(states.get(k, {}).get("pose_world") is None for k in GLASS_IDS + PLATE_IDS):
         return 0
 
-    glass_positions = [_pos_xy(states, g) for g in GLASS_IDS]
-    best = 0
-    for perm in itertools.permutations(range(3)):
-        count = sum(
-            1 for gi, ti in enumerate(perm)
-            if _dist_xy(glass_positions[gi], TARGETS[ti]) <= TOLERANCE_M
-        )
-        best = max(best, count)
-    return best
+    centers = [quat_rotate_vector(states[p], PLATE_CENTER) for p in PLATE_IDS]
+    matches = []
+    for glass in GLASS_IDS:
+        static = {"type": "object_static", "object": glass, "threshold": 0.05, "check_angular": True}
+        if not _upright(states, glass) or not evaluate_conditions([static], states, ctx={}):
+            continue
+        x, y, z = states[glass]["pose_world"][:3]
+        matches.append({
+            i for i, (px, py, pz) in enumerate(centers)
+            if math.hypot(x - px, y - py) <= TOLERANCE_M and 0 < z - pz <= MAX_BASE_HEIGHT_M
+        })
 
-
-def _glasses_static(states: Dict[str, Any]) -> bool:
-    """All three glasses must be at rest.
-
-    A glass that merely passes through a target while still rolling must NOT
-    be judged placed.
-    """
-    from success.condition_evaluator import evaluate_conditions
-    conds = [
-        {"type": "object_static", "object": g, "threshold": 0.05, "check_angular": True}
-        for g in GLASS_IDS
-    ]
-    return evaluate_conditions(conds, states, ctx={})
+    return max(
+        sum(i in candidates for i, candidates in zip(assignment, matches))
+        for assignment in itertools.permutations(range(len(PLATE_IDS)), len(matches))
+    )
 
 
 def check_success(states: Dict[str, Any], ctx: Dict[str, Any], params: Dict[str, Any]) -> bool:
@@ -85,9 +66,4 @@ def check_success(states: Dict[str, Any], ctx: Dict[str, Any], params: Dict[str,
     if phase == "three_placed":
         return _count_placed(states) >= 3
 
-    # terminal: all 3 placed and upright AND at rest
-    return (
-        _count_placed(states) >= 3
-        and all(_upright(states, g) for g in GLASS_IDS)
-        and _glasses_static(states)
-    )
+    return _count_placed(states) == len(GLASS_IDS)
