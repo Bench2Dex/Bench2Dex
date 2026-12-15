@@ -13,10 +13,13 @@ from success.state_utils import get_joint_position
 StateMap = Dict[str, Any]
 
 
-_LEFT_MELODY = (18, 18, 23, 23, 24, 24, 23)
+# In the outer octaves of the scene 79 USD, white keys 16 and 31
+# start the two-black-key groups (C). G and A are four and five
+# white keys higher. Joint IDs include black keys and are not pitches.
+_LEFT_MELODY = (16, 16, 21, 21, 22, 22, 21)
 
 
-_RIGHT_MELODY = (33, 33, 38, 38, 39, 39, 38)
+_RIGHT_MELODY = (31, 31, 35, 35, 36, 36, 35)
 
 
 _PIANO_PRESS_THRESHOLD = 0.004
