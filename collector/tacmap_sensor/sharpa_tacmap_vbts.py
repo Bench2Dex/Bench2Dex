@@ -14,6 +14,7 @@ from isaaclab.sensors.ray_caster.ray_cast_utils import obtain_world_pose_from_vi
 from isaaclab.utils.warp import raycast_dynamic_meshes
 from isaaclab.sensors.ray_caster.multi_mesh_ray_caster import MultiMeshRayCaster
 
+from .mesh_contact import raycast_pad_contact
 from .torch_jit_utils import deform_quantize
 import torchvision.transforms as transforms
 
@@ -118,6 +119,12 @@ class SharpaTacmap(MultiMeshRayCaster):
 
         # read the points and normals on the surface points array (load on CPU then copy to device)
         resolution_step = self.cfg.resolution_step
+        self._valid_pixels = None
+        if self.cfg.valid_mask_npy is not None:
+            valid = np.load(self.cfg.valid_mask_npy, allow_pickle=False)
+            if valid.shape != (self.cfg.native_resolution,) * 2 or valid.dtype != np.bool_ or not valid.any():
+                raise ValueError(f"Invalid tactile pad mask: {self.cfg.valid_mask_npy}")
+            self._valid_pixels = torch.as_tensor(valid[::resolution_step, ::resolution_step].copy(), device=self._device)
         pts_np = np.load(self.cfg.points_npy)[::resolution_step, ::resolution_step, :]
         nrm_np = np.load(self.cfg.normals_npy)[::resolution_step, ::resolution_step, :]
         # (x,y,3) reshape to (N, 3), N=x*y
@@ -443,57 +450,31 @@ class SharpaTacmap(MultiMeshRayCaster):
             self._mesh_orientations_w[:, mesh_idx : mesh_idx + count] = ori_w
             mesh_idx += count
 
-        # ray cast and store the hits
-        self.ray_hits_w[env_ids], ray_depth, ray_normal, _, ray_mesh_ids = raycast_dynamic_meshes(
-            self._ray_starts_w[env_ids],
-            self._ray_directions_w[env_ids],
-            mesh_ids_wp=self._mesh_ids_wp,  # list with shape num_envs x num_meshes_per_env
-            max_dist=self.cfg.max_distance,
-            mesh_positions_w=self._mesh_positions_w[env_ids],
-            mesh_orientations_w=self._mesh_orientations_w[env_ids],
-            return_distance=True,
-            return_normal=False,
-        )
+        starts = self._ray_starts_w[env_ids]
+        directions = self._ray_directions_w[env_ids]
+        if self.cfg.same_target_contact:
+            hits, depth, ray_mesh_ids = raycast_pad_contact(
+                self._mesh_ids_wp, env_ids, self._mesh_positions_w, self._mesh_orientations_w,
+                starts, directions, self.cfg.max_distance, self.cfg.cpd_max_dist,
+            )
+            cpd_keep = torch.isfinite(depth)
+        else:
+            scene = dict(mesh_ids_wp=self._mesh_ids_wp, mesh_positions_w=self._mesh_positions_w[env_ids],
+                         mesh_orientations_w=self._mesh_orientations_w[env_ids], return_distance=True)
+            hits, depth, _, _, ray_mesh_ids = raycast_dynamic_meshes(
+                starts, directions, **scene, max_dist=self.cfg.max_distance, return_mesh_id=self.cfg.update_mesh_ids,
+            )
+            first_hit = torch.isfinite(depth)
+            advance = torch.where(first_hit, depth.clamp_min(0) - 0.0001, 0).unsqueeze(-1)
+            _, back_depth, _, _, _ = raycast_dynamic_meshes(
+                starts + directions * advance, -directions, **scene, max_dist=self.cfg.cpd_max_dist,
+            )
+            cpd_keep = first_hit & torch.isfinite(back_depth)
 
-        cpd_hits = self.ray_hits_w[env_ids]            # (N,3)
-        cpd_distance = ray_depth            # (N,)
-        cpd_has_hit_1st = torch.isfinite(cpd_distance)
-
-        # CPD: advance-start second raycast just beyond the first hit
-        cpd_eps = -1e-4          # tiny step beyond the surface
-
-        # new start points = start + dir * (dist + eps)
-        # A miss has infinite distance. Keep second-pass starts finite; the
-        # first-hit mask below still invalidates these rays in the output.
-        cpd_advance = torch.where(
-            cpd_has_hit_1st, cpd_distance.clamp_min(0.0) + cpd_eps, 0.0
-        ).unsqueeze(-1)
-            # use the same starts as first pass
-        cpd_ray_starts = self._ray_starts_w[env_ids] + self._ray_directions_w[env_ids] * cpd_advance              # (N,3)
-
-        # second pass from advanced starts
-        _, cpd_ray_depth, _, _, _ = raycast_dynamic_meshes(
-            cpd_ray_starts,
-            -self._ray_directions_w[env_ids],
-            mesh_ids_wp=self._mesh_ids_wp,  # list with shape num_envs x num_meshes_per_env
-            max_dist=self.cfg.cpd_max_dist, # cpd_max_dist is defined in cfg, which should provide a relatively large value
-            mesh_positions_w=self._mesh_positions_w[env_ids],
-            mesh_orientations_w=self._mesh_orientations_w[env_ids],
-            return_distance=True,
-            return_normal=False,
-            return_mesh_id=False,
-        )
-
-        # Invalidate when contact is detected on CPD pass
-        cpd_keep = torch.isfinite(cpd_distance) & torch.isfinite(cpd_ray_depth)
-
-        # filter out the "odd situation" that the points is outside the object mesh
-        ray_depth_afterCPD = torch.where(cpd_keep, cpd_distance, torch.zeros_like(cpd_distance)) 
-        export_ray_depth = torch.where(
-            torch.isfinite(ray_depth_afterCPD),
-            ray_depth_afterCPD,
-            torch.zeros_like(ray_depth_afterCPD),
-        )
+        self.ray_hits_w[env_ids] = hits
+        if self._valid_pixels is not None:
+            cpd_keep &= self._valid_pixels.view(1, -1)
+        export_ray_depth = torch.where(cpd_keep, depth, 0)
         self._data.output["distance_along_normal_m"][env_ids] = export_ray_depth.view(-1, self.num_rays, 1)
         self._data.output["contact_mask"][env_ids] = cpd_keep.view(-1, self.num_rays, 1)
 
@@ -503,6 +484,8 @@ class SharpaTacmap(MultiMeshRayCaster):
             image_size = self.cfg.native_resolution // self.cfg.resolution_step
             export_ray_depth_quantize = export_ray_depth_quantize.reshape(len(env_ids), image_size, image_size)
             export_ray_depth_quantize = self.blur(export_ray_depth_quantize)
+            if self._valid_pixels is not None:
+                export_ray_depth_quantize.masked_fill_(~self._valid_pixels, 0)
 
             self._data.output["distance_along_normal"][env_ids] = export_ray_depth_quantize.view(-1, self.num_rays, 1)
 

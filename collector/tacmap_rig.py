@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from collector.tacmap_configs import ROBOT_KEY_TO_TACMAP_CFG, TacMapHandCfg, resolve_tacmap_site_body_name
+from collector.tacmap_configs import ROBOT_KEY_TO_TACMAP_CFG, TacMapHandCfg, TacMapNpyGroup, resolve_tacmap_site_body_name
 from collector.tactile import _body_name_in_articulation, _sanitize_name
 
 if TYPE_CHECKING:
@@ -36,26 +37,45 @@ def _resolve_sensor_map_dir(cfg: TacMapHandCfg) -> Path:
     return (_DATASET_ROBOTS_ROOT / cfg.dataset_key / "tactile_sensor").resolve()
 
 
-def _missing_asset_paths(cfg: TacMapHandCfg, sensor_map_dir: Path | None = None) -> list[Path]:
+def surface_groups(cfg: TacMapHandCfg, sensor_dir: Path) -> tuple[TacMapNpyGroup, ...]:
+    """Use individually mounted pads when the asset directory declares them."""
+    manifest = sensor_dir / "site_maps.json"
+    if not manifest.is_file():
+        return cfg.npy_groups
+    spec = json.loads(manifest.read_text(encoding="utf-8"))
+    if spec["dataset_key"] != cfg.dataset_key or set(spec["sites"]) != set(cfg.site_names):
+        raise ValueError(f"TacMap site manifest does not match {cfg.dataset_key}: {manifest}")
+    return tuple(
+        TacMapNpyGroup(
+            site, spec["sites"][site].get("points_npy", f"{site}_point.npy"),
+            spec["sites"][site].get("normals_npy", f"{site}_normal.npy"), (site,),
+        )
+        for site in cfg.site_names
+    )
+
+
+def _missing_asset_paths(cfg: TacMapHandCfg, sensor_map_dir: str | Path | None = None) -> list[Path]:
     sensor_dir = Path(sensor_map_dir).resolve() if sensor_map_dir is not None else _resolve_sensor_map_dir(cfg)
     missing: list[Path] = []
-    for group in cfg.npy_groups:
+    for group in surface_groups(cfg, sensor_dir):
         if not group.site_names:
             continue
         for filename in (group.points_npy, group.normals_npy):
             path = sensor_dir / filename
             if not path.is_file():
                 missing.append(path.resolve())
+    if (sensor_dir / "site_maps.json").is_file():
+        missing.extend(p for site in cfg.site_names if not (p := sensor_dir / f"{site}_valid.npy").is_file())
     return missing
 
 
-def tacmap_supported(robot_key: str) -> bool:
+def tacmap_supported(robot_key: str, sensor_map_dir: str | Path | None = None) -> bool:
     """Return true when TacMap is configured and all required surface maps exist."""
 
     cfg = ROBOT_KEY_TO_TACMAP_CFG.get(str(robot_key))
     if cfg is None:
         return False
-    return not _missing_asset_paths(cfg)
+    return not _missing_asset_paths(cfg, sensor_map_dir)
 
 
 def _stage_has_prim(prim_path: str) -> bool | None:
@@ -217,6 +237,7 @@ class TacMapRig:
         self._sensors: dict[str, Any] = {}
         self._tacmap_site_names = tuple(self._hand_cfg.site_names)
         self._site_to_npy = self._load_site_npy_map()
+        self._has_site_maps = (self._sensor_map_dir / "site_maps.json").is_file()
         self._site_to_body = self._build_site_body_map()
         self._tacmap_sensor_cls, self._tacmap_sensor_cfg_cls, self._grid_pattern_cfg_cls = _load_tacmap_types()
 
@@ -245,7 +266,7 @@ class TacMapRig:
             raise FileNotFoundError(f"TacMap assets missing for {self._robot_key}: {missing_list}")
 
         site_to_npy: dict[str, tuple[str, str]] = {}
-        for group in self._hand_cfg.npy_groups:
+        for group in surface_groups(self._hand_cfg, self._sensor_map_dir):
             if not group.site_names:
                 continue
             points_npy = _require_file(self._sensor_map_dir / group.points_npy)
@@ -288,6 +309,8 @@ class TacMapRig:
             data_types=["distance_along_normal"],
             points_npy=points_npy,
             normals_npy=normals_npy,
+            valid_mask_npy=str(self._sensor_map_dir / f"{site_name}_valid.npy") if self._has_site_maps else None,
+            same_target_contact=self._has_site_maps and self._robot_key != "multi_iiwa7_with_sharpa",
             resolution_step=self._resolution_step,
             native_resolution=self._hand_cfg.native_resolution,
             max_distance=self._max_distance,
