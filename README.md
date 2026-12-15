@@ -41,8 +41,10 @@
 ---
 
 ## 📰 News
-- 🏆 **The [Bench2Dex Leaderboard](https://bench2dex.github.io/Bench2Dex-Leaderboard/) is live!** We welcome PRs with policy results on [Leaderboard repository](https://github.com/Bench2Dex/Bench2Dex-Leaderboard#readme) and matching original Bench2Dex evaluation logs on [HF Leaderboard repository](https://huggingface.co/datasets/Bench2Dex/Leaderboard#readme). Sanitize all submitted files and follow the linked submission guidelines.
-- 🛠️ Fixed several known issues with Pi0.5 policy.
+
+- 🔥 [2026/12] 🫳 **Bench2Dex Tactile 2.0** is released! The updated dataset and robot assets provide better tactile coverage and patch alignment across all 12 dexterous hands. See [Dataset](https://www.modelscope.cn/datasets/Bench2Dex/Bench2Dex_tactile2.0) | [Tactile Robot Assets](https://www.modelscope.cn/datasets/Bench2Dex/Bench2Dex/tree/master/Robots_Tactile).
+- 🔥 [2026/10] 🏆 **Bench2Dex Leaderboard** is live! We welcome PRs with policy results and matching original evaluation logs. Follow the submission guidelines and sanitize all files. See [Leaderboard](https://bench2dex.github.io/Bench2Dex-Leaderboard/) | [Submission Guidelines](https://github.com/Bench2Dex/Bench2Dex-Leaderboard#readme) | [Evaluation Logs](https://huggingface.co/datasets/Bench2Dex/Leaderboard#readme).
+- 🔥 [2026/10] 🛠️ Fixed several known issues with the **π₀.₅** policy.
 
 ## 🎬 Overview
 
